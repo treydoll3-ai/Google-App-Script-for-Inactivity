@@ -1,10 +1,10 @@
 /**
- * Team Goals Engine v3.4.5 — Lean Sheet-as-App (Detection + Audit)
+ * Team Goals Engine v3.4.6 — Lean Sheet-as-App (Detection + Audit)
  * Public template: no owner-specific ids. The spreadsheet is the bound sheet, or
  * Script Property SPREADSHEET_ID (set by setupForSpreadsheet) for a standalone project.
  * Bound Apps Script, 10-min trigger. Threat model: THREAT_MODEL.md.
  */
-var ENGINE_VERSION = '3.4.5', HANDLER_FN = 'runSheetEngine';
+var ENGINE_VERSION = '3.4.6', HANDLER_FN = 'runSheetEngine';
 var K_ST_ = 'ENGINE_STATE_V34', K_DL_ = 'ENGINE_DELIV_V34', K_BG_ = 'ENGINE_BUDGET_V34', K_LKG_ = 'ENGINE_STATE_V34_LKG';
 var MIN_ = 60000, HOUR_ = 3600000, DAY_ = 86400000;
 var TIME_BUDGET_ = 240000, MAX_FETCH_ = 30, MAX_AUDIT_ = 60, MAX_PEND_ = 50, MAX_EVC_ = 100, CHUNK_BYTES_ = 8000, MAX_PROPS_ = 430000, SNAP_ = 1000, REVIEW_H_ = 48;
@@ -14,7 +14,7 @@ var DEFAULTS = {
   daily_ping_cap_green: 12, daily_ping_cap_yellow: 5, daily_ping_cap_red: 0,
   per_bot_daily_cap: 3, inactivity_daily_cap: 4, quiet_start_hour: 22, quiet_end_hour: 7,
   due_soon_minutes: 60, min_note_chars: 20, max_blocked_before_flag: 2, max_pushes_before_flag: 2,
-  inactivity_bot_id: ''
+  inactivity_bot_id: '', decider_bot_id: '', digest_to: 'owner'
 };
 
 var ENG_B_ = 'last_wake_at,blocked_count,due_push_count,last_ping_key,exception_flag,delivery_attempts,next_retry_at,evidence_status'.split(',');
@@ -746,6 +746,20 @@ function setBotWebhook(botId, url, key) {
       return { ok: true, bot_id: id };
   });
 }
+function setBotWebhooksBatch(entries) {
+  return withLock_(function() {
+      if (!Array.isArray(entries) || !entries.length) throw new Error('Empty entries');
+      var routes = routes_(), ids = [];
+      for (var i = 0; i < entries.length; i++) {
+        var e = entries[i] || {}, id = str_(e.botId || e.bot_id), u = str_(e.url), k = str_(e.key);
+        if (!id || !ALLOWED_HOOK_.test(u) || k.length < 8) throw new Error('Invalid entry at ' + i);
+        routes[id] = { url: u, key: k };
+        ids.push(id);
+      }
+      props_().setProperty('WEBHOOK_ROUTES', JSON.stringify(routes));
+      return { ok: true, count: ids.length, bot_ids: ids };
+  });
+}
 function missingWebhookTargets_(ss) {
   if (!ss) return [];
   var cfg = readSettings_(ss), rawS = readSettingsRaw_(ss), out = [], seen = {};
@@ -1199,4 +1213,4 @@ function int_(v, def) { var n = parseInt(v, 10); return isNaN(n) ? (def || 0) : 
 function isDate_(v) { return Object.prototype.toString.call(v) === '[object Date]' && !isNaN(v.getTime()); }
 function has_(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
 function skip_(r) { return { skipped: true, reason: r, pings_sent: 0, exceptions_sent: 0, errors: [] }; }
-if (typeof module !== 'undefined') module.exports = { runSheetEngine: runSheetEngine, setup: setup, onOpen: onOpen, approveOwnerEdits: approveOwnerEdits, turnOn: turnOn, turnOff: turnOff, runNow: runNow, turnOnAndRun: turnOnAndRun, missingWebhookTargets_: missingWebhookTargets_, setBotWebhook: setBotWebhook, addBotWebhookPrompt: addBotWebhookPrompt, testInactivityPing: testInactivityPing, selfTest: selfTest, installTrigger: installTrigger, removeTriggers: removeTriggers, setupForSpreadsheet: setupForSpreadsheet, setupReport: setupReport, botActive_: botActive_, removeTriggers, parseDateMs_: parseDateMs_, isVagueText_: isVagueText_, normEv_: normEv_ };
+if (typeof module !== 'undefined') module.exports = { runSheetEngine: runSheetEngine, setup: setup, onOpen: onOpen, approveOwnerEdits: approveOwnerEdits, turnOn: turnOn, turnOff: turnOff, runNow: runNow, turnOnAndRun: turnOnAndRun, missingWebhookTargets_: missingWebhookTargets_, setBotWebhook: setBotWebhook, setBotWebhooksBatch: setBotWebhooksBatch, addBotWebhookPrompt: addBotWebhookPrompt, testInactivityPing: testInactivityPing, selfTest: selfTest, installTrigger: installTrigger, removeTriggers: removeTriggers, setupForSpreadsheet: setupForSpreadsheet, setupReport: setupReport, botActive_: botActive_, removeTriggers, parseDateMs_: parseDateMs_, isVagueText_: isVagueText_, normEv_: normEv_ };
