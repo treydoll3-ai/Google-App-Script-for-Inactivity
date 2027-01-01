@@ -1,10 +1,10 @@
 /**
- * Team Goals Engine v3.4.4 — Lean Sheet-as-App (Detection + Audit)
+ * Team Goals Engine v3.4.5 — Lean Sheet-as-App (Detection + Audit)
  * Public template: no owner-specific ids. The spreadsheet is the bound sheet, or
  * Script Property SPREADSHEET_ID (set by setupForSpreadsheet) for a standalone project.
  * Bound Apps Script, 10-min trigger. Threat model: THREAT_MODEL.md.
  */
-var ENGINE_VERSION = '3.4.4', HANDLER_FN = 'runSheetEngine';
+var ENGINE_VERSION = '3.4.5', HANDLER_FN = 'runSheetEngine';
 var K_ST_ = 'ENGINE_STATE_V34', K_DL_ = 'ENGINE_DELIV_V34', K_BG_ = 'ENGINE_BUDGET_V34', K_LKG_ = 'ENGINE_STATE_V34_LKG';
 var MIN_ = 60000, HOUR_ = 3600000, DAY_ = 86400000;
 var TIME_BUDGET_ = 240000, MAX_FETCH_ = 30, MAX_AUDIT_ = 60, MAX_PEND_ = 50, MAX_EVC_ = 100, CHUNK_BYTES_ = 8000, MAX_PROPS_ = 430000, SNAP_ = 1000, REVIEW_H_ = 48;
@@ -724,6 +724,8 @@ function menuCtx_(ss) {
 }
 function turnOn() { return setStatusMenu_('on'); }
 function turnOff() { return setStatusMenu_('off'); }
+function runNow(event) { return runSheetEngine(event); }
+function turnOnAndRun(event) { var st = setStatusMenu_('on'); if (!st || !st.ok) return st; return { ok: true, status: 'on', scan: runSheetEngine(event) }; }
 function setStatusMenu_(val) {
   return withLock_(function() {
       var ss = getSS_(); if (!ss) return { ok: false };
@@ -744,12 +746,38 @@ function setBotWebhook(botId, url, key) {
       return { ok: true, bot_id: id };
   });
 }
+function missingWebhookTargets_(ss) {
+  if (!ss) return [];
+  var cfg = readSettings_(ss), rawS = readSettingsRaw_(ss), out = [], seen = {};
+  var inactUrl = str_(rawS.inactivity_webhook_url), inactId = str_(cfg.inactivity_bot_id) || 'inactivity';
+  if (ALLOWED_HOOK_.test(inactUrl) && !inactRoute_({ cfg: cfg })) { out.push({ id: inactId, name: 'Inactivity', url: inactUrl }); seen[inactId] = true; }
+  var rtb = readTable_(ss, 'Team_Roster'), tctx = { cfg: cfg, roster: {}, hasActiveCol: rtb.idx ? has_(rtb.idx, 'active') : false };
+  rtb.rows.forEach(function(r) { var bid = str_(r.o.bot_id); if (bid) tctx.roster[bid] = r.o; });
+  rtb.rows.forEach(function(r) {
+      var bid = str_(r.o.bot_id), u = str_(r.o.webhook_url);
+      if (!bid || seen[bid] || !ALLOWED_HOOK_.test(u) || routeFor_(bid) || !botActive_(tctx, bid)) return;
+      out.push({ id: bid, name: str_(r.o.bot_name) || bid, url: u }); seen[bid] = true;
+  });
+  return out;
+}
+
 function addBotWebhookPrompt() {
-  var ui = SpreadsheetApp.getUi();
+  var ui = SpreadsheetApp.getUi(), ss = getSS_(), targets = missingWebhookTargets_(ss);
+  if (targets.length) {
+      var done = 0;
+      for (var i = 0; i < targets.length; i++) {
+        var t = targets[i];
+        var k = ui.prompt('Add webhook key (' + (i + 1) + '/' + targets.length + ')', t.name + ' (' + t.id + ')\nURL from sheet: ' + t.url + '\nWebhook Key:', ui.ButtonSet.OK_CANCEL);
+        if (k.getSelectedButton() !== ui.Button.OK) break;
+        var key = str_(k.getResponseText());
+        if (key) { setBotWebhook(t.id, t.url, key); done++; }
+      }
+      return { ok: done === targets.length, registered: done, remaining: targets.length - done };
+  }
   var b = ui.prompt('Add bot webhook', 'Bot ID (or "inactivity"):', ui.ButtonSet.OK_CANCEL); if (b.getSelectedButton() !== ui.Button.OK) return;
   var u = ui.prompt('Add bot webhook', 'Webhook URL:', ui.ButtonSet.OK_CANCEL); if (u.getSelectedButton() !== ui.Button.OK) return;
-  var k = ui.prompt('Add bot webhook', 'Webhook Key:', ui.ButtonSet.OK_CANCEL); if (k.getSelectedButton() !== ui.Button.OK) return;
-  setBotWebhook(b.getResponseText(), u.getResponseText(), k.getResponseText());
+  var k2 = ui.prompt('Add bot webhook', 'Webhook Key:', ui.ButtonSet.OK_CANCEL); if (k2.getSelectedButton() !== ui.Button.OK) return;
+  return setBotWebhook(b.getResponseText(), u.getResponseText(), k2.getResponseText());
 }
 function testInactivityPing() { return selfTest(); }
 function selfTest() {
@@ -801,7 +829,8 @@ function setupReport() {
   add('setup_checklist_closed', st.rows.length > 0 && !pend.length, st.rows.length ? (pend.length ? 'open: ' + pend.join(', ') : 'all items pass or waived') : 'Setup tab empty', 'complete or get an owner waiver for each open item');
   add('status_off', low_(cfg.status) === 'off', 'status=' + cfg.status, 'keep off until the owner says turn on');
   var ok = items.every(function(i) { return i.pass; });
-  return { ok: ok, version: ENGINE_VERSION, routes: ids, items: items };
+  var rawS = readSettingsRaw_(ss), sheetUrls = {}; if (ALLOWED_HOOK_.test(str_(rawS.inactivity_webhook_url))) sheetUrls[str_(cfg.inactivity_bot_id) || 'inactivity'] = true; for (var sb in tctx.roster) if (has_(tctx.roster, sb) && ALLOWED_HOOK_.test(str_(tctx.roster[sb].webhook_url))) sheetUrls[sb] = true;
+  return { ok: ok, version: ENGINE_VERSION, routes: ids, sheet_urls: Object.keys(sheetUrls), items: items };
 }
 function installTrigger(m) { removeTriggers(); ScriptApp.newTrigger(HANDLER_FN).timeBased().everyMinutes(m || 10).create(); }
 function removeTriggers() { ScriptApp.getProjectTriggers().forEach(function(t) { if (t.getHandlerFunction() === HANDLER_FN) ScriptApp.deleteTrigger(t); }); }
@@ -1143,7 +1172,7 @@ function parseDateMs_(v) {
   }
   return 0; // strict: only ISO-8601 (YYYY-MM-DD...) or a real Date cell; locale strings like 12/31/2026 are flagged missing_due_date
 }
-function tz_() { try { return (typeof Session !== 'undefined' && Session.getScriptTimeZone()) || 'America/New_York'; } catch (e) { return 'America/New_York'; } }
+function tz_() { try { var s = typeof Session !== 'undefined' && Session.getScriptTimeZone(); if (s) return s; } catch (e) {} try { var ss = getSS_(); if (ss && typeof ss.getSpreadsheetTimeZone === 'function' && ss.getSpreadsheetTimeZone()) return ss.getSpreadsheetTimeZone(); } catch (e) {} return 'America/New_York'; }
 function getHourET_(d) { return int_(Utilities.formatDate(d, tz_(), 'H'), 0); }
 function fmtDateET_(d) { return Utilities.formatDate(d, tz_(), 'yyyy-MM-dd'); }
 function isQuiet_(h, s, e) { return s > e ? (h >= s || h < e) : (h >= s && h < e); }
@@ -1170,4 +1199,4 @@ function int_(v, def) { var n = parseInt(v, 10); return isNaN(n) ? (def || 0) : 
 function isDate_(v) { return Object.prototype.toString.call(v) === '[object Date]' && !isNaN(v.getTime()); }
 function has_(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
 function skip_(r) { return { skipped: true, reason: r, pings_sent: 0, exceptions_sent: 0, errors: [] }; }
-if (typeof module !== 'undefined') module.exports = { runSheetEngine: runSheetEngine, setup: setup, onOpen: onOpen, approveOwnerEdits: approveOwnerEdits, turnOn: turnOn, turnOff: turnOff, setBotWebhook: setBotWebhook, addBotWebhookPrompt: addBotWebhookPrompt, testInactivityPing: testInactivityPing, selfTest: selfTest, installTrigger: installTrigger, removeTriggers: removeTriggers, setupForSpreadsheet: setupForSpreadsheet, setupReport: setupReport, botActive_: botActive_, removeTriggers, parseDateMs_: parseDateMs_, isVagueText_: isVagueText_, normEv_: normEv_ };
+if (typeof module !== 'undefined') module.exports = { runSheetEngine: runSheetEngine, setup: setup, onOpen: onOpen, approveOwnerEdits: approveOwnerEdits, turnOn: turnOn, turnOff: turnOff, runNow: runNow, turnOnAndRun: turnOnAndRun, missingWebhookTargets_: missingWebhookTargets_, setBotWebhook: setBotWebhook, addBotWebhookPrompt: addBotWebhookPrompt, testInactivityPing: testInactivityPing, selfTest: selfTest, installTrigger: installTrigger, removeTriggers: removeTriggers, setupForSpreadsheet: setupForSpreadsheet, setupReport: setupReport, botActive_: botActive_, removeTriggers, parseDateMs_: parseDateMs_, isVagueText_: isVagueText_, normEv_: normEv_ };

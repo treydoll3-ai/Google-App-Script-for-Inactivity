@@ -6,5 +6,7 @@ The files in this repository hold no secrets. Setup is done by the Inactivity bo
 
 SHA-256:
 
-- `Code.gs`: `6ab0c4724b92b251a4c44cc1c339cb2ac7f00b61980ba564b71c39a629550ba7`
+- `Code.gs`: `179126dcb08e03ffb3c9d83ee8a8347892a184f1ff02a072961f3d3926b9c4af`
 - `appsscript.json`: `dc734275daf773ddc6e3175308427fb06e7a685fcff15ff0dc27bf4b10d9d12f`
+
+Older versions remain reachable at their commit.
