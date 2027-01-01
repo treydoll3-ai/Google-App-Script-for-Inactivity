@@ -1,10 +1,10 @@
 /**
- * Team Goals Engine v3.4.6 — Lean Sheet-as-App (Detection + Audit)
+ * Team Goals Engine v3.4.7 — Lean Sheet-as-App (Detection + Audit)
  * Public template: no owner-specific ids. The spreadsheet is the bound sheet, or
  * Script Property SPREADSHEET_ID (set by setupForSpreadsheet) for a standalone project.
  * Bound Apps Script, 10-min trigger. Threat model: THREAT_MODEL.md.
  */
-var ENGINE_VERSION = '3.4.6', HANDLER_FN = 'runSheetEngine';
+var ENGINE_VERSION = '3.4.7', HANDLER_FN = 'runSheetEngine';
 var K_ST_ = 'ENGINE_STATE_V34', K_DL_ = 'ENGINE_DELIV_V34', K_BG_ = 'ENGINE_BUDGET_V34', K_LKG_ = 'ENGINE_STATE_V34_LKG';
 var MIN_ = 60000, HOUR_ = 3600000, DAY_ = 86400000;
 var TIME_BUDGET_ = 240000, MAX_FETCH_ = 30, MAX_AUDIT_ = 60, MAX_PEND_ = 50, MAX_EVC_ = 100, CHUNK_BYTES_ = 8000, MAX_PROPS_ = 430000, SNAP_ = 1000, REVIEW_H_ = 48;
@@ -12,7 +12,7 @@ var TIME_BUDGET_ = 240000, MAX_FETCH_ = 30, MAX_AUDIT_ = 60, MAX_PEND_ = 50, MAX
 var DEFAULTS = {
   status: 'off', paused_until: '', usage_tier: 'green',
   daily_ping_cap_green: 12, daily_ping_cap_yellow: 5, daily_ping_cap_red: 0,
-  per_bot_daily_cap: 3, inactivity_daily_cap: 4, quiet_start_hour: 22, quiet_end_hour: 7,
+  per_bot_daily_cap: 3, inactivity_daily_cap: 4, inactivity_progress_cap: 20, quiet_start_hour: 22, quiet_end_hour: 7,
   due_soon_minutes: 60, min_note_chars: 20, max_blocked_before_flag: 2, max_pushes_before_flag: 2,
   inactivity_bot_id: '', decider_bot_id: '', digest_to: 'owner'
 };
@@ -28,7 +28,7 @@ var TABS_ = [
 var GOAL_F_ = 'status,title,done_predicate,owner_override,activated_at'.split(',');
 var HDR_ = {
   Settings: ['key', 'value', 'notes'],
-  Goals: ['goal_id'].concat(GOAL_F_),
+  Goals: ['goal_id'].concat(GOAL_F_, ['next_step_to_done']),
   Team_Roster: 'bot_id,bot_name,capabilities,cost_share_pct,on_goal_relevance,status,webhook_url,reliability_score,pings_answered,pings_missed,active'.split(','),
   Milestones: 'milestone_id,goal_id,title,owner_bot_id,owner_bot_name,status,depends_on,next_action,due_at,evidence_ref,output_ref,blocker,proposed_alt,last_note,updated_at,revision,required_next_step,coord_ack'.split(',').concat(ENG_M),
   Commitments: 'commitment_id,goal_id,bot_id,bot_name,commitment_text,due_at,status,evidence_ref,blocker,proposed_alt,last_note,updated_at,revision,required_next_step,coord_ack'.split(',').concat(ENG_C),
@@ -88,7 +88,8 @@ function runSheetEngine(event) {
       ctx.red = true;
     }
     if (!ctx.quiet) { drainDeliveries_(ctx); drainAlerts_(ctx); }
-    buildBoard_(ctx); scanCursor_(ctx); teamStall_(ctx);
+    ctx.spots = [];
+    buildBoard_(ctx); scanCursor_(ctx); flushSpots_(ctx); verifyWait_(ctx); teamStall_(ctx); idleGoals_(ctx);
     reviewOverdue_(ctx);
     if (!ctx.quiet) drainAlerts_(ctx);
     else { if (ctx.red) redOverflow_(ctx); saveAll_(ctx); return skip_('quiet_hours'); }
@@ -357,22 +358,28 @@ function scanRow_(ctx, tab, o, id, key) {
   var goal = str_(o.goal_id); if (!goal || !ctx.goals[goal]) return;
   var st = low_(o.status), prevSt = low_(rs.f.st);
   if (!VALID_ST_RE_.test(st)) { triggerExc_(ctx, tab, id, goal, o, rs, ['invalid_status'], 'Unknown status: ' + st); return; }
-  if (TERM_RE_.test(st)) { rs.f.st = st; if (!rs.doneAt) rs.doneAt = ctx.t; return; }
+  // v3.4.7: reliability is credited only when a task is verified done, never on an unverified done claim.
+  if (TERM_RE_.test(st)) { if (st === 'verified_done' && prevSt !== 'verified_done' && rs.lpa) noteRel_(ctx, str_(o[tab.owner]), true); rs.f.st = st; if (!rs.doneAt) rs.doneAt = ctx.t; return; }
   rs.doneAt = 0;
   var ownerId = str_(o[tab.owner]), ownerName = str_(o[tab.ownerName]);
   if (prevSt && prevSt !== st) {
       if ((prevSt === 'blocked' && st === 'in_progress') || (prevSt === 'in_progress' && st === 'blocked')) rs.pp = (rs.pp || 0) + 1;
       if (st === 'blocked') { rs.bc = (rs.bc || 0) + 1; wRow_(ctx, tab, id, { blocked_count: rs.bc }); }
-      if (rs.lpa && /^(in_progress|done|completed)$/.test(st)) noteRel_(ctx, ownerId, true);
+      if (rs.lpa && st === 'in_progress') noteRel_(ctx, ownerId, true);
   }
   rs.f.st = st;
   if (st === 'done' || st === 'completed') {
       var ev = str_(o.evidence_ref), ne = normEv_(ev);
-      if (!ev) { wRow_(ctx, tab, id, { evidence_status: 'missing' }); rs.es = 'missing'; triggerExc_(ctx, tab, id, goal, o, rs, ['done_no_evidence'], 'Done without evidence_ref'); return; }
+      if (!ev) { wRow_(ctx, tab, id, { evidence_status: 'missing' }); rs.es = 'missing'; if (prevSt !== st) noteRel_(ctx, ownerId, false); triggerExc_(ctx, tab, id, goal, o, rs, ['done_no_evidence'], 'Done without evidence_ref'); return; }
       if (ne && ctx.ev[ne] && ctx.ev[ne].length > 1 && ctx.ev[ne][0] !== key) { wRow_(ctx, tab, id, { evidence_status: 'reused' }); rs.es = 'reused'; triggerExc_(ctx, tab, id, goal, o, rs, ['reused_evidence'], 'Evidence reused across ' + ctx.ev[ne].join(', ')); return; }
       var v = verifyEv_(ctx, ev, o); wRow_(ctx, tab, id, { evidence_status: v.status }); rs.es = v.status;
       if (v.status === 'verified') { rs.ef = ''; rs.efa = rs.ela = 0; return; }
-      if (v.status !== 'pending') triggerExc_(ctx, tab, id, goal, o, rs, [v.status === 'spot_check' ? 'evidence_spot_check' : (v.status === 'missing' ? 'done_no_evidence' : 'evidence_unverifiable')], v.reason);
+      if (v.status !== 'pending') {
+        // v3.4.7: a flagged fake completion (no or unverifiable evidence) counts against reliability, once per done claim.
+        if (v.status !== 'spot_check' && prevSt !== st) noteRel_(ctx, ownerId, false);
+        if (v.status === 'spot_check') queueSpot_(ctx, tab, id, goal, o, rs, v.reason);
+        else triggerExc_(ctx, tab, id, goal, o, rs, [v.status === 'missing' ? 'done_no_evidence' : 'evidence_unverifiable'], v.reason);
+      }
       return;
   }
   if (st === 'blocked') {
@@ -547,7 +554,7 @@ function execDeliv_(ctx, item, rs) {
       var ok = false, err = '';
       try { var code = postHook_(route.url, route.key, item.payload); ok = (code >= 200 && code < 300); if (!ok) err = 'HTTP ' + code; }
       catch (e) { err = String(e && e.message ? e.message : e); }
-      if (item.isExc) ctx.b.inactivity++; else { ctx.b.total++; ctx.b.bots[item.botId] = (ctx.b.bots[item.botId] || 0) + 1; }
+      if (item.isExc) { if (item.progress) ctx.b.progress = (ctx.b.progress || 0) + 1; else ctx.b.inactivity++; } else { ctx.b.total++; ctx.b.bots[item.botId] = (ctx.b.bots[item.botId] || 0) + 1; }
       saveBudget_(ctx.b);
       if (!ok) {
       item.nextRetryAt = ctx.t + Math.min(item.attempts * 15 * MIN_, 60 * MIN_);
@@ -584,7 +591,7 @@ function drainDeliveries_(ctx) {
       var it = ctx.dl.items[k];
       if (!it || (it.nextRetryAt && ctx.t < it.nextRetryAt)) return;
       if (!it.isExc && !botActive_(ctx, it.botId)) { delete ctx.dl.items[k]; writeChunks_(K_DL_, ctx.dl); return; }
-      if (!it.sent && ((it.isExc && ctx.b.inactivity >= ctx.cfg.inactivity_daily_cap) || (!it.isExc && (ctx.b.total >= cap_(ctx.cfg) || (ctx.b.bots[it.botId] || 0) >= ctx.cfg.per_bot_daily_cap)))) return;
+      if (!it.sent && ((it.isExc && (it.progress ? (ctx.b.progress || 0) >= progressCap_(ctx) : ctx.b.inactivity >= ctx.cfg.inactivity_daily_cap)) || (!it.isExc && (ctx.b.total >= cap_(ctx.cfg) || (ctx.b.bots[it.botId] || 0) >= ctx.cfg.per_bot_daily_cap)))) return;
       execDeliv_(ctx, it, (it.tab && it.rowId) ? ctx.st.rows[it.tab + ':' + it.rowId] : null);
   });
 }
@@ -597,10 +604,36 @@ function redOverflow_(ctx) {
   if (!hasWaiting_(ctx.ss, did))
       escalate_(ctx, '', did, 'Red tier: ' + ks.length + ' alert(s) undelivered because the Inactivity daily cap is used: ' + ks.slice(0, 5).map(function(k) { return ctx.dl.alerts[k].code; }).join(', '));
 }
+function isProgressAlert_(a) { return !!a && (a.idleGoal || a.spotBatch || /(^|\+)(evidence_spot_check|goal_no_open_work)(\+|$)/.test(String(a.code || '') + '+' + (a.codes || []).join('+'))); }
+// v3.4.7b: progress lane ceiling. Default 20/day, yellow x0.5, red x0.25, never below 3.
+function progressCap_(ctx) {
+  var base = int_(ctx.cfg.inactivity_progress_cap, 20); if (base <= 0) base = 20;
+  var tier = ctx.red ? 'red' : low_(ctx.tier);
+  var f = tier === 'red' ? 0.25 : tier === 'yellow' ? 0.5 : 1;
+  return Math.max(3, Math.floor(base * f));
+}
 function drainAlerts_(ctx) {
+  var keys = Object.keys(ctx.dl.alerts || {}); if (!keys.length) return;
+  var prog = keys.filter(function(k) { return isProgressAlert_(ctx.dl.alerts[k]); });
+  var prob = keys.filter(function(k) { return !isProgressAlert_(ctx.dl.alerts[k]); });
+  var byAge = function(a, b) { return (ctx.dl.alerts[a].createdAt || 0) - (ctx.dl.alerts[b].createdAt || 0); };
+  prog.sort(byAge); prob.sort(byAge);
+  // Progress wakes first (own ceiling), then problem wakes oldest first (existing cap).
+  if (prog.length) {
+    if (!inactRoute_(ctx)) ctx.res.errors.push('missing_route:inactivity');
+    else if ((ctx.b.progress || 0) >= progressCap_(ctx)) ctx.res.budget_blocked++;
+    else drainBatch_(ctx, prog.slice(0, 10), true);
+  }
+  if (prob.length) {
+    if (!inactRoute_(ctx)) { if (!prog.length) ctx.res.errors.push('missing_route:inactivity'); }
+    else if (ctx.b.inactivity >= ctx.cfg.inactivity_daily_cap) ctx.res.budget_blocked++;
+    else drainBatch_(ctx, prob.slice(0, 10), false);
+  }
+}
+function drainBatch_(ctx, batch, progress) {
   var keys = Object.keys(ctx.dl.alerts || {});
-  if (!keys.length || !inactRoute_(ctx) || ctx.b.inactivity >= ctx.cfg.inactivity_daily_cap) return;
-  var batch = keys.slice(0, 10), excs = [], codes = {}, first = ctx.dl.alerts[batch[0]];
+  var excs = [], codes = {}, first = ctx.dl.alerts[batch[0]];
+  var idleSent = batch.filter(function(k) { return ctx.dl.alerts[k] && ctx.dl.alerts[k].idleGoal; }).map(function(k) { return ctx.dl.alerts[k].goal; });
   batch.forEach(function(k) {
       var a = ctx.dl.alerts[k]; if (!a) return;
       if (a.key === '_overflow') { // expand the collapsed summary so every affected row is named
@@ -613,13 +646,29 @@ function drainAlerts_(ctx) {
   var cl = Object.keys(codes), did = 'alert:' + hash_(batch.join('|'));
   var p = basePayload_(ctx, 'sheet.accountability_exception', first.tab, first.rowId, first.goal || '', did);
   p.untrusted_fields = ['title', 'status', 'evidence_ref', 'blocker', 'proposed_alt', 'last_note']; p.exceptions = excs;
-  if (execDeliv_(ctx, mkDeliv_(did, cl.join('+'), '', first.rowId, '', p.goal_id, 'inactivity', 'Inactivity', p, did, true, cl.join('+'), ctx.t), null)) {
+  var spotAlerts = batch.filter(function(k) { return ctx.dl.alerts[k] && ctx.dl.alerts[k].spotBatch; });
+  if (spotAlerts.length) {
+      p.spot_check_rows = [];
+      spotAlerts.forEach(function(k) { (ctx.dl.alerts[k].rows || []).forEach(function(x) { p.spot_check_rows.push(x); }); });
+      p.action_required = 'Verify each listed done row: set verified_done if the evidence is real and satisfies the task, otherwise reopen with specific feedback.';
+  }
+  if (idleSent.length) {
+      p.idle_goals = idleSent.map(function(gid) {
+        var g = readTable_(ctx.ss, 'Goals').rows.filter(function(r) { return str_(r.o.goal_id) === gid; })[0];
+        var vm = readTable_(ctx.ss, 'Milestones').rows.filter(function(r) { return str_(r.o.goal_id) === gid && low_(r.o.status) === 'verified_done'; }).map(function(r) { return { milestone_id: clean_(r.o.milestone_id, 40), title: clean_(r.o.title, 140), owner_bot_id: clean_(r.o.owner_bot_id, 64), evidence_ref: clean_(r.o.evidence_ref, 200), evidence_status: clean_(r.o.evidence_status, 30) }; });
+        return { goal_id: gid, title: g ? clean_(g.o.title, 140) : '', done_predicate: g ? clean_(g.o.done_predicate, 300) : '', next_step_to_done: g ? clean_(g.o.next_step_to_done, 300) : '', verified_milestones: vm };
+      });
+      if (idleSent.length === 1) { var ig = p.idle_goals[0]; p.goal_id = ig.goal_id; p.title = ig.title; p.done_predicate = ig.done_predicate; p.next_step_to_done = ig.next_step_to_done; p.verified_milestones = ig.verified_milestones; }
+  }
+  if (execDeliv_(ctx, (function(d) { d.progress = !!progress; return d; })(mkDeliv_(did, cl.join('+'), '', first.rowId, '', p.goal_id, 'inactivity', 'Inactivity', p, did, true, cl.join('+'), ctx.t)), null)) {
+      idleSent.forEach(function(gid) { var rc = (ctx.st.idle || (ctx.st.idle = {}))[gid] || (ctx.st.idle[gid] = { sends: 0, last: 0 }); rc.sends++; rc.last = ctx.t; });
       batch.forEach(function(k) {
       var a = ctx.dl.alerts[k];
       if (a && a.tab && a.rowId) {
         var rs = ctx.st.rows[a.tab + ':' + a.rowId]; if (rs && a.idCol) { rs.ela = ctx.t; rs.ef = a.code; }
         if (a.idCol) writeById_(ctx.ss, a.tab, a.idCol, a.rowId, { exception_flag: a.code, last_wake_at: ctx.now.toISOString() });
       }
+      if (a && a.members) a.members.forEach(function(m) { var mr = ctx.st.rows[m.tab + ':' + m.id]; if (mr) { mr.ela = ctx.t; mr.ef = 'evidence_spot_check'; } writeById_(ctx.ss, m.tab, m.idCol, m.id, { exception_flag: 'evidence_spot_check', last_wake_at: ctx.now.toISOString() }); });
       delete ctx.dl.alerts[k];
       });
       writeChunks_(K_DL_, ctx.dl);
@@ -634,11 +683,12 @@ function normEv_(v) {
   var m = s.match(/^https?:\/\/(?:drive|docs)\.google\.com\/(?:file|document|spreadsheets|presentation)\/d\/([A-Za-z0-9_-]+)/i) || s.match(/^https?:\/\/drive\.google\.com\/open\?id=([A-Za-z0-9_-]+)/i);
   return m ? 'drive:' + m[1] : (/^https?:\/\//i.test(s) ? s.replace(/#.*$/, '').replace(/\?.*$/, '').replace(/\/+$/, '').toLowerCase() : s);
 }
-function isValidEv_(v) { var s = str_(v); return !!s && (/^https?:\/\//i.test(s) || /^(ch|plink|in|pi|cs|sub|cus|price|prod)_[A-Za-z0-9]+$/.test(s) || /^drive:[A-Za-z0-9_-]{4,}$/.test(s) || /^\/[A-Za-z0-9_.\/-]+$/.test(s)); }
+function isValidEv_(v) { var s = str_(v); return !!s && (/^https?:\/\//i.test(s) || /^(ch|plink|in|pi|cs|sub|cus|price|prod)_[A-Za-z0-9_]+$/.test(s) || /^drive:[A-Za-z0-9_-]{4,}$/.test(s) || /^\/[A-Za-z0-9_.\/-]+$/.test(s)); }
 function verifyEv_(ctx, evRaw, o) {
   var s = str_(evRaw);
-  if (!isValidEv_(s)) return { status: 'missing', reason: 'Invalid format' };
-  if (/^(ch|plink|in|pi|cs|sub|cus|price|prod)_/.test(s) || /^drive:/.test(s) || /^\//.test(s)) return { status: 'spot_check', reason: 'Spot-check' };
+  if (!isValidEv_(s)) return { status: 'missing', reason: 'Invalid evidence format: "' + clip_(s, 60) + '" is not a URL, Drive id, file path, or Stripe id (prefix_letters/digits, e.g. plink_1Abc)' };
+  if (/^(ch|plink|in|pi|cs|sub|cus|price|prod)_/.test(s)) return { status: 'spot_check', reason: 'Stripe-style id ' + clip_(s, 60) + (/_test(_|$)/.test(s) ? ' (test-style id)' : '') + ': needs a spot-check that it exists and matches the task' };
+  if (/^drive:/.test(s) || /^\//.test(s)) return { status: 'spot_check', reason: 'Spot-check' };
   var host = hostOf_(s);
   if (!domains_()[host]) return { status: 'unverifiable', reason: 'Disallowed domain ' + host };
   if (host === 'drive.google.com') return { status: 'spot_check', reason: 'Drive spot-check' };
@@ -680,6 +730,7 @@ function setup() {
       var ss = getSS_(); if (!ss) throw new Error('No spreadsheet');
       props_().setProperty('SPREADSHEET_ID', ss.getId());
       for (var n in HDR_) ensureTab_(ss, n, HDR_[n]);
+      ensureTab_(ss, 'Goals', HDR_.Goals); // v3.4.7: adds optional next_step_to_done
       var curS = readSettingsRaw_(ss), shS = ss.getSheetByName('Settings');
       for (var k in DEFAULTS) if (!has_(curS, k)) appendNamed_(ss, 'Settings', { key: k, value: String(DEFAULTS[k]), notes: 'default' });
       ['Settings', 'Goals', 'Audit'].forEach(function(n) { var sh = ss.getSheetByName(n); if (sh && sh.protect) try { sh.protect().setDescription(n).setWarningOnly(true); } catch (e) {} });
@@ -1043,13 +1094,17 @@ function growCols_(sh, need) {
   var max = sh.getMaxColumns();
   if (max < need) sh.insertColumnsAfter(max, need - max);
 }
+// v3.4.7: minimum grid widths. setupReport checks Milestones has at least 30 columns; every tab is at least its header width.
+var MIN_COLS_ = { Milestones: 30 };
+function fitCols_(sh, name, hdrLen) { growCols_(sh, Math.max(hdrLen || 0, MIN_COLS_[name] || 0)); }
 function ensureTab_(ss, name, hdr) {
   var sh = ss.getSheetByName(name);
-  if (!sh) { sh = ss.insertSheet(name); sh.appendRow(hdr); return sh; }
+  if (!sh) { sh = ss.insertSheet(name); growCols_(sh, hdr.length); sh.appendRow(hdr); fitCols_(sh, name, hdr.length); return sh; }
   var v = sh.getDataRange().getValues(), cur = v.length ? v[0].map(str_) : [];
-  if (!cur.length || !cur.join('')) { growCols_(sh, hdr.length); sh.getRange(1, 1, 1, hdr.length).setValues([hdr]); return sh; }
+  if (!cur.length || !cur.join('')) { growCols_(sh, hdr.length); sh.getRange(1, 1, 1, hdr.length).setValues([hdr]); fitCols_(sh, name, hdr.length); return sh; }
   var miss = hdr.filter(function(h) { return cur.indexOf(h) < 0; });
   if (miss.length) { growCols_(sh, cur.length + miss.length); sh.getRange(1, cur.length + 1, 1, miss.length).setValues([miss]); }
+  fitCols_(sh, name, Math.max(hdr.length, cur.length + miss.length));
   return sh;
 }
 function logAct_(ss, now, act, goal, tier, sum, eid, idem) { var lid = 'L-' + Utilities.getUuid().slice(0, 8);
@@ -1085,12 +1140,172 @@ function reviewOverdue_(ctx) {
     if (!hasWaiting_(ctx.ss, wid)) escalate_(ctx, '', wid, 'Revision review pending over ' + REVIEW_H_ + 'h: Audit row ' + x.row + ' ' + x.tab + ':' + x.rid + ' (' + clip_(x.note, 120) + '). Review Audit and mark review_status=reviewed.');
   });
 }
+// v3.4.7: a task counts as stalled only on a real stall signal: overdue with a miss, blocked past the limit,
+// or no response (miss ladder >= 2). Exception flags such as a routine evidence spot-check, a done claim under
+// review, or a fresh excuse do not count, and tasks in grace (not yet due, recently assigned) are skipped.
+function taskStalled_(ctx, r, o, tab) {
+  var st = low_(o.status);
+  if (/^(done|completed)$/.test(st)) return false;
+  if ((r.ma || 0) >= 2) return true;
+  var dueMs = parseDateMs_(o.due_at), overdue = !!dueMs && ctx.t > dueMs;
+  if (overdue && ((r.ma || 0) >= 1 || /stall/.test(str_(r.ef)))) return true;
+  if (st === 'blocked' && (r.bc || 0) >= ctx.cfg.max_blocked_before_flag) return true;
+  return false;
+}
 function teamStall_(ctx) {
   var act = 0, st = 0;
-  for (var k in ctx.st.rows) { var r = ctx.st.rows[k]; if (!r || r.doneAt || TERM_RE_.test(low_(r.f.st))) continue; act++; if (r.ma >= 2 || r.ef) st++; }
-  if (act >= 2 && st === act && !ctx.b.team_stall && !hasWaiting_(ctx.ss, 'W-TEAM-STALL')) {
-      escalate_(ctx, '', 'W-TEAM-STALL', 'All ' + act + ' active tasks stalled'); ctx.b.team_stall = true; saveBudget_(ctx.b);
+  TABS_.forEach(function(tab) {
+    var tbl = ctx.tables && ctx.tables[tab.name]; if (!tbl) return;
+    tbl.rows.forEach(function(row) {
+      var id = str_(row.o[tab.id]); if (!id) return;
+      var r = ctx.st.rows[tab.name + ':' + id]; if (!r || r.unrev) return;
+      var goal = str_(row.o.goal_id); if (!goal || !ctx.goals[goal]) return;
+      if (TERM_RE_.test(low_(row.o.status))) return;
+      act++; if (taskStalled_(ctx, r, row.o, tab)) st++;
+    });
+  });
+  var allStalled = act >= 2 && st === act;
+  var rows = readTable_(ctx.ss, 'Waiting_On_Owner').rows.filter(function(w) { return waitingId_(w.o) === 'W-TEAM-STALL'; });
+  var open = rows.filter(function(w) { return !/^(resolved|closed|done)$/.test(low_(w.o.status)); });
+  if (allStalled) {
+    if (!open.length) {
+      if (rows.length) writeById_(ctx.ss, 'Waiting_On_Owner', str_(rows[0].o.item_id) ? 'item_id' : 'decision_id', 'W-TEAM-STALL', { status: 'open', resolved_at: '', surfaced_at: ctx.now.toISOString() });
+      else escalate_(ctx, '', 'W-TEAM-STALL', 'All ' + act + ' active tasks stalled');
+      ctx.b.team_stall = true; saveBudget_(ctx.b);
+    }
+  } else if (open.length) {
+    // Condition cleared (a task is healthy, verified, or in grace): close the open team-stall escalation.
+    open.forEach(function(w) { writeById_(ctx.ss, 'Waiting_On_Owner', str_(w.o.item_id) ? 'item_id' : 'decision_id', 'W-TEAM-STALL', { status: 'resolved', resolved_at: ctx.now.toISOString() }); });
+    if (ctx.b.team_stall) { ctx.b.team_stall = false; saveBudget_(ctx.b); }
+    logAct_(ctx.ss, ctx.now, 'team_stall_resolved', '', ctx.tier, 'W-TEAM-STALL closed: ' + st + ' of ' + act + ' active tasks stalled');
   }
+}
+// v3.4.7 bug 4: an active goal whose milestones are all verified_done/cancelled (or that has none) leaves every bot idle
+// until the next daily planning pass. Each tick, send Inactivity one goal_no_open_work exception per such goal,
+// deduped per goal for 60 minutes. After 2 sends with the condition still true, open one W-IDLE-<goal> owner row,
+// which is resolved automatically once the goal has an open milestone again.
+var OPEN_WORK_RE_ = /^(open|todo|assigned|in_progress|blocked|done|completed)$/;
+function idleGoals_(ctx) {
+  var goals = readTable_(ctx.ss, 'Goals'), ms = readTable_(ctx.ss, 'Milestones');
+  var idle = ctx.st.idle || (ctx.st.idle = {});
+  var waiting = readTable_(ctx.ss, 'Waiting_On_Owner').rows;
+  goals.rows.forEach(function(g) {
+    var gid = str_(g.o.goal_id); if (!gid) return;
+    var key = 'idle:' + gid, wid = 'W-IDLE-' + gid.replace(/[^A-Za-z0-9_-]/g, '_');
+    var rows = ms.rows.filter(function(r) { return str_(r.o.goal_id) === gid && str_(r.o.milestone_id); });
+    var openWork = rows.some(function(r) { var s = low_(r.o.status); return !s || OPEN_WORK_RE_.test(s); });
+    var rec = idle[gid];
+    var openIdle = waiting.filter(function(w) { return waitingId_(w.o) === wid && !/^(resolved|closed|done)$/.test(low_(w.o.status)); });
+    // A goal with no milestone rows at all is left to the planning pass (commitments-only boards); only finished boards fire.
+    if (low_(g.o.status) !== 'active' || openWork || !rows.length) {
+      // Condition cleared: close the idle escalation and reset the send count.
+      openIdle.forEach(function(w) { writeById_(ctx.ss, 'Waiting_On_Owner', str_(w.o.item_id) ? 'item_id' : 'decision_id', wid, { status: 'resolved', resolved_at: ctx.now.toISOString() }); });
+      if (openIdle.length) logAct_(ctx.ss, ctx.now, 'idle_goal_resolved', gid, ctx.tier, wid + ' closed: ' + (openWork ? 'goal has open work' : 'goal is ' + low_(g.o.status)));
+      if (rec) delete idle[gid];
+      if (ctx.dl.alerts[key]) { delete ctx.dl.alerts[key]; writeChunks_(K_DL_, ctx.dl); }
+      return;
+    }
+    rec = rec || (idle[gid] = { sends: 0, last: 0 });
+    if (rec.sends >= 2 && !openIdle.length && !waiting.some(function(w) { return waitingId_(w.o) === wid; })) {
+      escalate_(ctx, gid, wid, 'Goal ' + gid + ' has no open milestones after 2 goal_no_open_work alerts; finished work has not met the done predicate: ' + clip_(str_(g.o.done_predicate), 120));
+      waiting = readTable_(ctx.ss, 'Waiting_On_Owner').rows;
+    }
+    if (rec.last && ctx.t - rec.last < 60 * MIN_) { ctx.res.deduped++; return; }
+    if (ctx.dl.alerts[key] || ctx.dl.items[key]) return;
+    var verified = rows.filter(function(r) { return low_(r.o.status) === 'verified_done'; }).map(function(r) {
+      return { milestone_id: clean_(r.o.milestone_id, 40), title: clean_(r.o.title, 140), owner_bot_id: clean_(r.o.owner_bot_id, 64), evidence_ref: clean_(r.o.evidence_ref, 200), evidence_status: clean_(r.o.evidence_status, 30) };
+    });
+    var summary = 'Goal ' + gid + ' is active but has no open milestones; plan the next step toward: ' + clip_(str_(g.o.done_predicate), 120);
+    var queued = function() { ctx.dl.alerts[key] = { code: 'goal_no_open_work', codes: ['goal_no_open_work'], tab: 'Goals', idCol: 'goal_id', rowId: gid, goal: gid, summary: clean_(summary, 180), createdAt: ctx.t, idleGoal: true }; capAlerts_(ctx); writeChunks_(K_DL_, ctx.dl); };
+    if (ctx.quiet) { queued(); return; }
+    if ((ctx.b.progress || 0) >= progressCap_(ctx)) { ctx.res.budget_blocked++; queued(); return; }
+    if (!inactRoute_(ctx)) { ctx.res.errors.push('missing_route:inactivity'); logAct_(ctx.ss, ctx.now, 'missing_route', gid, ctx.tier, 'No route for Inactivity'); return; }
+    var p = basePayload_(ctx, 'sheet.accountability_exception', 'Goals', gid, gid, key + ':' + ctx.t);
+    p.untrusted_fields = ['title', 'done_predicate', 'next_step_to_done', 'verified_milestones'];
+    p.exceptions = [{ code: 'goal_no_open_work', summary: clean_(summary, 180) }];
+    p.title = clean_(g.o.title, 140); p.done_predicate = clean_(g.o.done_predicate, 300);
+    p.next_step_to_done = clean_(g.o.next_step_to_done, 300);
+    p.verified_milestones = verified;
+    p.action_required = 'Plan the next concrete milestone(s) backward from done_predicate and assign them now.';
+    if (execDeliv_(ctx, mkDeliv_(key, 'goal_no_open_work', '', '', '', gid, 'inactivity', 'Inactivity', p, key, true, 'goal_no_open_work', ctx.t), null)) { rec.sends++; rec.last = ctx.t; }
+  });
+  for (var k in idle) if (has_(idle, k) && !goals.rows.some(function(g) { return str_(g.o.goal_id) === k; })) delete idle[k];
+}
+// v3.4.7b progress lane: done rows awaiting verification are batched per goal (up to 5 rows per wake)
+// and sent on the progress budget, not the problem-exception cap.
+function queueSpot_(ctx, tab, id, goal, o, rs, reason) {
+  var flag = 'evidence_spot_check';
+  if (rs.efa) {
+      if (rs.ela && (ctx.t - rs.ela) < 4 * HOUR_) { ctx.res.deduped++; return; }
+      if (rs.ef === flag && (rs.erc || 0) >= 1 && (ctx.t - rs.efa) >= 8 * HOUR_) {
+        if (!rs.escalated) { escalate_(ctx, goal, id, 'Unresolved ' + flag + ' >8h: ' + reason); rs.escalated = true; }
+        return;
+      }
+  }
+  if (!rs.efa || rs.ef !== flag) { rs.efa = ctx.t; rs.erc = 0; rs.escalated = false; } else { rs.erc = (rs.erc || 0) + 1; }
+  (ctx.spots = ctx.spots || []).push({ tab: tab, id: id, goal: goal, rs: rs, reason: reason,
+    row: { tab: tab.name, row_id: id, goal_id: goal || '', title: clean_(o[tab.text], 140), owner_bot_id: clean_(o[tab.owner], 64), owner_bot_name: clean_(o[tab.ownerName], 60), evidence_ref: clean_(o.evidence_ref, 200), reason: clean_(reason, 180) } });
+}
+function flushSpots_(ctx) {
+  var groups = {}, order = [];
+  (ctx.spots || []).forEach(function(x) {
+    var gk = (x.goal || '');
+    var qk = Object.keys(ctx.dl.alerts).filter(function(k) { var a = ctx.dl.alerts[k]; return a && a.spotBatch && (a.rows || []).some(function(r) { return r.tab === x.tab.name && r.row_id === x.id; }); });
+    if (qk.length) return;
+    if (!groups[gk]) { groups[gk] = []; order.push(gk); }
+    groups[gk].push(x);
+  });
+  order.forEach(function(gk) {
+    var list = groups[gk];
+    for (var i = 0; i < list.length; i += 5) {
+      var chunk = list.slice(i, i + 5), ids = chunk.map(function(x) { return x.tab.name + ':' + x.id; });
+      var key = 'spot:' + (gk || '-') + ':' + hash_(ids.join('|')) + ':' + ctx.t;
+      var summary = 'Done awaiting verification: ' + chunk.map(function(x) { return x.id + ' (' + x.reason + ')'; }).join('; ');
+      var alert = { code: 'evidence_spot_check', codes: ['evidence_spot_check'], tab: chunk[0].tab.name, idCol: chunk[0].tab.id, rowId: chunk[0].id, goal: gk, summary: clean_(summary, 180), createdAt: ctx.t, spotBatch: true, rows: chunk.map(function(x) { return x.row; }), members: chunk.map(function(x) { return { tab: x.tab.name, id: x.id, idCol: x.tab.id }; }) };
+      var queue = function() { ctx.dl.alerts[key] = alert; capAlerts_(ctx); writeChunks_(K_DL_, ctx.dl); };
+      if (ctx.quiet) { queue(); continue; }
+      if ((ctx.b.progress || 0) >= progressCap_(ctx)) { ctx.res.budget_blocked++; queue(); continue; }
+      if (!inactRoute_(ctx)) { ctx.res.errors.push('missing_route:inactivity'); logAct_(ctx.ss, ctx.now, 'missing_route', gk, ctx.tier, 'No route for Inactivity'); continue; }
+      var p = basePayload_(ctx, 'sheet.accountability_exception', chunk[0].tab.name, chunk[0].id, gk, key);
+      p.untrusted_fields = ['title', 'evidence_ref', 'spot_check_rows'];
+      p.exceptions = [{ code: 'evidence_spot_check', summary: clean_(summary, 180) }];
+      p.spot_check_rows = alert.rows;
+      p.title = alert.rows[0].title; p.evidence_ref = alert.rows[0].evidence_ref;
+      p.action_required = 'Verify each listed done row: set verified_done if the evidence is real and satisfies the task, otherwise reopen with specific feedback.';
+      var d = mkDeliv_(key, 'evidence_spot_check', '', '', '', gk, 'inactivity', 'Inactivity', p, key, true, 'evidence_spot_check', ctx.t); d.progress = true;
+      if (execDeliv_(ctx, d, null)) {
+        chunk.forEach(function(x) { x.rs.ela = ctx.t; x.rs.ef = 'evidence_spot_check'; wRow_(ctx, x.tab, x.id, { exception_flag: 'evidence_spot_check', last_wake_at: ctx.now.toISOString() }); });
+      }
+    }
+  });
+  ctx.spots = [];
+}
+// A done row waiting more than 60 minutes for verification gets one W-VERIFY-<row> owner row,
+// resolved when the row is verified_done or reopened (no longer done/completed).
+function verifyWait_(ctx) {
+  var vw = ctx.st.vw || (ctx.st.vw = {});
+  var waiting = readTable_(ctx.ss, 'Waiting_On_Owner').rows;
+  TABS_.forEach(function(tab) {
+    var tbl = ctx.tables && ctx.tables[tab.name]; if (!tbl) return;
+    tbl.rows.forEach(function(r) {
+      var id = str_(r.o[tab.id]); if (!id) return;
+      var k = tab.name + ':' + id, st = low_(r.o.status), wid = 'W-VERIFY-' + (tab.name === 'Milestones' ? '' : 'C-') + id.replace(/[^A-Za-z0-9_-]/g, '_');
+      var isDone = /^(done|completed)$/.test(st);
+      var rows = waiting.filter(function(w) { return waitingId_(w.o) === wid; });
+      var open = rows.filter(function(w) { return !/^(resolved|closed|done)$/.test(low_(w.o.status)); });
+      if (!isDone) {
+        if (vw[k]) delete vw[k];
+        open.forEach(function(w) { writeById_(ctx.ss, 'Waiting_On_Owner', str_(w.o.item_id) ? 'item_id' : 'decision_id', wid, { status: 'resolved', resolved_at: ctx.now.toISOString() }); });
+        if (open.length) logAct_(ctx.ss, ctx.now, 'verify_wait_resolved', str_(r.o.goal_id), ctx.tier, wid + ' closed: ' + id + ' is ' + (st || 'blank'));
+        return;
+      }
+      if (!vw[k]) vw[k] = ctx.t;
+      if (ctx.t - vw[k] > 60 * MIN_ && !rows.length) {
+        escalate_(ctx, str_(r.o.goal_id), wid, id + ' has been done for over 60 minutes without verification (evidence_status ' + (str_(r.o.evidence_status) || 'blank') + '). Verify it or reopen it.');
+        waiting = readTable_(ctx.ss, 'Waiting_On_Owner').rows;
+      }
+    });
+  });
 }
 function makeRow_(tab, o) {
   var st = low_(o.status), rs = { f: { st: st }, ma: int_(o.miss_attempts || o.attempts, 0), bc: int_(o.blocked_count, 0), dp: int_(o.due_push_count, 0), pp: 0, lpk: str_(o.last_ping_key), lpa: 0, ef: str_(o.exception_flag), efa: 0, ela: 0, es: str_(o.evidence_status), lb: '', ln: '', lu: '', failedKey: '', revPing: false, unrev: false, doneAt: 0 };
@@ -1213,4 +1428,4 @@ function int_(v, def) { var n = parseInt(v, 10); return isNaN(n) ? (def || 0) : 
 function isDate_(v) { return Object.prototype.toString.call(v) === '[object Date]' && !isNaN(v.getTime()); }
 function has_(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
 function skip_(r) { return { skipped: true, reason: r, pings_sent: 0, exceptions_sent: 0, errors: [] }; }
-if (typeof module !== 'undefined') module.exports = { runSheetEngine: runSheetEngine, setup: setup, onOpen: onOpen, approveOwnerEdits: approveOwnerEdits, turnOn: turnOn, turnOff: turnOff, runNow: runNow, turnOnAndRun: turnOnAndRun, missingWebhookTargets_: missingWebhookTargets_, setBotWebhook: setBotWebhook, setBotWebhooksBatch: setBotWebhooksBatch, addBotWebhookPrompt: addBotWebhookPrompt, testInactivityPing: testInactivityPing, selfTest: selfTest, installTrigger: installTrigger, removeTriggers: removeTriggers, setupForSpreadsheet: setupForSpreadsheet, setupReport: setupReport, botActive_: botActive_, removeTriggers, parseDateMs_: parseDateMs_, isVagueText_: isVagueText_, normEv_: normEv_ };
+if (typeof module !== 'undefined') module.exports = { runSheetEngine: runSheetEngine, setup: setup, onOpen: onOpen, approveOwnerEdits: approveOwnerEdits, turnOn: turnOn, turnOff: turnOff, runNow: runNow, turnOnAndRun: turnOnAndRun, missingWebhookTargets_: missingWebhookTargets_, setBotWebhook: setBotWebhook, setBotWebhooksBatch: setBotWebhooksBatch, addBotWebhookPrompt: addBotWebhookPrompt, testInactivityPing: testInactivityPing, selfTest: selfTest, installTrigger: installTrigger, removeTriggers: removeTriggers, setupForSpreadsheet: setupForSpreadsheet, setupReport: setupReport, botActive_: botActive_, removeTriggers, parseDateMs_: parseDateMs_, isVagueText_: isVagueText_, normEv_: normEv_, progressCap_: progressCap_ };
