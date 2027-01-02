@@ -1,10 +1,10 @@
 /**
- * Team Goals Engine v3.4.7 — Lean Sheet-as-App (Detection + Audit)
+ * Team Goals Engine v3.4.8 — Lean Sheet-as-App (Detection + Audit)
  * Public template: no owner-specific ids. The spreadsheet is the bound sheet, or
  * Script Property SPREADSHEET_ID (set by setupForSpreadsheet) for a standalone project.
  * Bound Apps Script, 10-min trigger. Threat model: THREAT_MODEL.md.
  */
-var ENGINE_VERSION = '3.4.7', HANDLER_FN = 'runSheetEngine';
+var ENGINE_VERSION = '3.4.8', HANDLER_FN = 'runSheetEngine';
 var K_ST_ = 'ENGINE_STATE_V34', K_DL_ = 'ENGINE_DELIV_V34', K_BG_ = 'ENGINE_BUDGET_V34', K_LKG_ = 'ENGINE_STATE_V34_LKG';
 var MIN_ = 60000, HOUR_ = 3600000, DAY_ = 86400000;
 var TIME_BUDGET_ = 240000, MAX_FETCH_ = 30, MAX_AUDIT_ = 60, MAX_PEND_ = 50, MAX_EVC_ = 100, CHUNK_BYTES_ = 8000, MAX_PROPS_ = 430000, SNAP_ = 1000, REVIEW_H_ = 48;
@@ -14,7 +14,7 @@ var DEFAULTS = {
   daily_ping_cap_green: 12, daily_ping_cap_yellow: 5, daily_ping_cap_red: 0,
   per_bot_daily_cap: 3, inactivity_daily_cap: 4, inactivity_progress_cap: 20, quiet_start_hour: 22, quiet_end_hour: 7,
   due_soon_minutes: 60, min_note_chars: 20, max_blocked_before_flag: 2, max_pushes_before_flag: 2,
-  inactivity_bot_id: '', decider_bot_id: '', digest_to: 'owner'
+  inactivity_bot_id: '', decider_bot_id: '', digest_to: 'owner', planner_bot_id: ''
 };
 
 var ENG_B_ = 'last_wake_at,blocked_count,due_push_count,last_ping_key,exception_flag,delivery_attempts,next_retry_at,evidence_status'.split(',');
@@ -234,7 +234,17 @@ function auditTab_(ctx, tab, first) {
     var fl = function(f, b, a, k, ak, m) { flag_(ctx, tab.name, id, goal, f, b, a, k, ak, m); };
     if (!rs) {
       rs = makeRow_(tab, r.o); st.rows[key] = rs;
-      if (curRev < 1) { rs.unrev = true; fl('revision', '', String(r.o.revision || ''), 'row_without_revision', 'norev:' + key, id + ' created without revision'); }
+      // v3.4.8: a Milestones row added while a planner bot's plan_request is outstanding is a legitimate planner row.
+      var byPlanner = tab.name === 'Milestones' && plannerWindow_(ctx, goal);
+      if (curRev < 1 && byPlanner) {
+        // Same as an Inactivity-created row: revision 1, confirmed with coord_ack 1, not held.
+        curRev = 1; tbl.sheet.getRange(r.rowNum, tbl.idx.revision + 1, 1, 1).setValues([[1]]); r.o.revision = 1;
+        if (has_(tbl.idx, 'coord_ack') && !str_(r.o.coord_ack)) { tbl.sheet.getRange(r.rowNum, tbl.idx.coord_ack + 1, 1, 1).setValues([[1]]); r.o.coord_ack = 1; }
+        rs = makeRow_(tab, r.o); st.rows[key] = rs;
+        fl('row', '', 'rev=1 st=' + curSt, 'planner_row', '', id + ' added by planner bot ' + str_(ctx.cfg.planner_bot_id) + '; revision set to 1');
+      }
+      else if (curRev < 1) { rs.unrev = true; fl('revision', '', String(r.o.revision || ''), 'row_without_revision', 'norev:' + key, id + ' created without revision'); }
+      else if (!first && byPlanner) fl('row', '', 'rev=' + curRev + ' st=' + curSt, 'planner_row', '', id + ' added by planner bot ' + str_(ctx.cfg.planner_bot_id));
       else if (!first) fl('row', '', 'rev=' + curRev + ' st=' + curSt, 'new_row');
       return;
     }
@@ -538,7 +548,7 @@ function triggerExc_(ctx, tab, id, goal, o, rs, codes, summary) {
 }
 
 function execDeliv_(ctx, item, rs) {
-  var route = item.isExc ? inactRoute_(ctx) : routeFor_(item.botId);
+  var route = item.planReq ? routeFor_(item.botId) : item.isExc ? inactRoute_(ctx) : routeFor_(item.botId);
   if (!route) return false;
   ctx.dl.items[item.id] = item; trimMap_(ctx.dl.items, MAX_PEND_);
   if (writeChunks_(K_DL_, ctx.dl) === false) {
@@ -554,7 +564,8 @@ function execDeliv_(ctx, item, rs) {
       var ok = false, err = '';
       try { var code = postHook_(route.url, route.key, item.payload); ok = (code >= 200 && code < 300); if (!ok) err = 'HTTP ' + code; }
       catch (e) { err = String(e && e.message ? e.message : e); }
-      if (item.isExc) { if (item.progress) ctx.b.progress = (ctx.b.progress || 0) + 1; else ctx.b.inactivity++; } else { ctx.b.total++; ctx.b.bots[item.botId] = (ctx.b.bots[item.botId] || 0) + 1; }
+      if (item.planReq) { /* v3.4.8: plan requests use neither the bot caps nor the Inactivity caps */ }
+      else if (item.isExc) { if (item.progress) ctx.b.progress = (ctx.b.progress || 0) + 1; else ctx.b.inactivity++; } else { ctx.b.total++; ctx.b.bots[item.botId] = (ctx.b.bots[item.botId] || 0) + 1; }
       saveBudget_(ctx.b);
       if (!ok) {
       item.nextRetryAt = ctx.t + Math.min(item.attempts * 15 * MIN_, 60 * MIN_);
@@ -572,7 +583,12 @@ function execDeliv_(ctx, item, rs) {
       item.sent = true; ctx.dl.items[item.id] = item; writeChunks_(K_DL_, ctx.dl);
   }
   var patch = { last_wake_at: ctx.now.toISOString(), delivery_attempts: item.attempts, next_retry_at: '' };
-  if (item.isExc) {
+  if (item.planReq) {
+      ctx.res.plan_requests_sent = (ctx.res.plan_requests_sent || 0) + 1;
+      var idleR = ctx.st.idle || (ctx.st.idle = {}), pr = idleR[item.goal] || (idleR[item.goal] = { sends: 0, last: 0 });
+      if (!pr.plan) { pr.plan = { bot: item.botId, at: ctx.t }; pr.sends++; pr.last = ctx.t; pr.fyiPending = true; }
+      logAct_(ctx.ss, ctx.now, 'plan_request', item.goal, ctx.tier, 'Goal ' + item.goal + ' has no open work -> plan request to ' + item.botName, item.id, item.id);
+  } else if (item.isExc) {
       ctx.res.exceptions_sent++; if (rs) { rs.ela = ctx.t; rs.ef = item.flag || item.kind; } patch.exception_flag = item.flag || item.kind;
       if (item.tab && item.rowId && item.idCol) writeById_(ctx.ss, item.tab, item.idCol, item.rowId, patch);
       logAct_(ctx.ss, ctx.now, 'exception_wake', item.goal, ctx.tier, item.rowId + ' -> ' + (item.flag || item.kind), item.id, item.id);
@@ -591,6 +607,7 @@ function drainDeliveries_(ctx) {
       var it = ctx.dl.items[k];
       if (!it || (it.nextRetryAt && ctx.t < it.nextRetryAt)) return;
       if (!it.isExc && !botActive_(ctx, it.botId)) { delete ctx.dl.items[k]; writeChunks_(K_DL_, ctx.dl); return; }
+      if (it.planReq) { if (!it.sent) execDeliv_(ctx, it, null); return; }
       if (!it.sent && ((it.isExc && (it.progress ? (ctx.b.progress || 0) >= progressCap_(ctx) : ctx.b.inactivity >= ctx.cfg.inactivity_daily_cap)) || (!it.isExc && (ctx.b.total >= cap_(ctx.cfg) || (ctx.b.bots[it.botId] || 0) >= ctx.cfg.per_bot_daily_cap)))) return;
       execDeliv_(ctx, it, (it.tab && it.rowId) ? ctx.st.rows[it.tab + ':' + it.rowId] : null);
   });
@@ -604,7 +621,7 @@ function redOverflow_(ctx) {
   if (!hasWaiting_(ctx.ss, did))
       escalate_(ctx, '', did, 'Red tier: ' + ks.length + ' alert(s) undelivered because the Inactivity daily cap is used: ' + ks.slice(0, 5).map(function(k) { return ctx.dl.alerts[k].code; }).join(', '));
 }
-function isProgressAlert_(a) { return !!a && (a.idleGoal || a.spotBatch || /(^|\+)(evidence_spot_check|goal_no_open_work)(\+|$)/.test(String(a.code || '') + '+' + (a.codes || []).join('+'))); }
+function isProgressAlert_(a) { return !!a && (a.idleGoal || a.spotBatch || /(^|\+)(evidence_spot_check|goal_no_open_work|plan_delegated)(\+|$)/.test(String(a.code || '') + '+' + (a.codes || []).join('+'))); }
 // v3.4.7b: progress lane ceiling. Default 20/day, yellow x0.5, red x0.25, never below 3.
 function progressCap_(ctx) {
   var base = int_(ctx.cfg.inactivity_progress_cap, 20); if (base <= 0) base = 20;
@@ -659,9 +676,13 @@ function drainBatch_(ctx, batch, progress) {
         return { goal_id: gid, title: g ? clean_(g.o.title, 140) : '', done_predicate: g ? clean_(g.o.done_predicate, 300) : '', next_step_to_done: g ? clean_(g.o.next_step_to_done, 300) : '', verified_milestones: vm };
       });
       if (idleSent.length === 1) { var ig = p.idle_goals[0]; p.goal_id = ig.goal_id; p.title = ig.title; p.done_predicate = ig.done_predicate; p.next_step_to_done = ig.next_step_to_done; p.verified_milestones = ig.verified_milestones; }
+      var pnr = idleSent.filter(function(gid) { return batch.some(function(k) { var a = ctx.dl.alerts[k]; return a && a.idleGoal && a.goal === gid && a.plannerNoResp; }); });
+      if (pnr.length) { p.planner_no_response = true; p.planner_bot_id = (ctx.dl.alerts[batch.filter(function(k) { return ctx.dl.alerts[k] && ctx.dl.alerts[k].plannerNoResp; })[0]] || {}).plannerBot || ''; }
   }
+  var deleg = batch.filter(function(k) { return ctx.dl.alerts[k] && ctx.dl.alerts[k].planDeleg; });
+  if (deleg.length) { p.planner_bot_id = ctx.dl.alerts[deleg[0]].plannerBot || ''; p.action_required = 'Log only: the planner bot was asked to create the next tasks. No action.'; }
   if (execDeliv_(ctx, (function(d) { d.progress = !!progress; return d; })(mkDeliv_(did, cl.join('+'), '', first.rowId, '', p.goal_id, 'inactivity', 'Inactivity', p, did, true, cl.join('+'), ctx.t)), null)) {
-      idleSent.forEach(function(gid) { var rc = (ctx.st.idle || (ctx.st.idle = {}))[gid] || (ctx.st.idle[gid] = { sends: 0, last: 0 }); rc.sends++; rc.last = ctx.t; });
+      idleSent.forEach(function(gid) { var rc = (ctx.st.idle || (ctx.st.idle = {}))[gid] || (ctx.st.idle[gid] = { sends: 0, last: 0 }); rc.sends++; rc.last = ctx.t; if (rc.plan && rc.plan.missed) rc.plan.fallback = true; });
       batch.forEach(function(k) {
       var a = ctx.dl.alerts[k];
       if (a && a.tab && a.rowId) {
@@ -732,7 +753,7 @@ function setup() {
       for (var n in HDR_) ensureTab_(ss, n, HDR_[n]);
       ensureTab_(ss, 'Goals', HDR_.Goals); // v3.4.7: adds optional next_step_to_done
       var curS = readSettingsRaw_(ss), shS = ss.getSheetByName('Settings');
-      for (var k in DEFAULTS) if (!has_(curS, k)) appendNamed_(ss, 'Settings', { key: k, value: String(DEFAULTS[k]), notes: 'default' });
+      for (var k in DEFAULTS) if (!has_(curS, k)) appendNamed_(ss, 'Settings', { key: k, value: String(DEFAULTS[k]), notes: k === 'planner_bot_id' ? 'who creates next tasks when work runs out; blank = Inactivity' : 'default' });
       ['Settings', 'Goals', 'Audit'].forEach(function(n) { var sh = ss.getSheetByName(n); if (sh && sh.protect) try { sh.protect().setDescription(n).setWarningOnly(true); } catch (e) {} });
       installTrigger(10);
       var mc = menuCtx_(ss), st = mc.st;
@@ -1201,22 +1222,55 @@ function idleGoals_(ctx) {
       // Condition cleared: close the idle escalation and reset the send count.
       openIdle.forEach(function(w) { writeById_(ctx.ss, 'Waiting_On_Owner', str_(w.o.item_id) ? 'item_id' : 'decision_id', wid, { status: 'resolved', resolved_at: ctx.now.toISOString() }); });
       if (openIdle.length) logAct_(ctx.ss, ctx.now, 'idle_goal_resolved', gid, ctx.tier, wid + ' closed: ' + (openWork ? 'goal has open work' : 'goal is ' + low_(g.o.status)));
+      if (rec && rec.plan && openWork) logAct_(ctx.ss, ctx.now, 'plan_request_answered', gid, ctx.tier, 'Planner bot ' + rec.plan.bot + ' added open work for ' + gid);
       if (rec) delete idle[gid];
       if (ctx.dl.alerts[key]) { delete ctx.dl.alerts[key]; writeChunks_(K_DL_, ctx.dl); }
+      var pk0 = 'plan:' + gid; if (ctx.dl.items[pk0]) { delete ctx.dl.items[pk0]; writeChunks_(K_DL_, ctx.dl); }
       return;
     }
     rec = rec || (idle[gid] = { sends: 0, last: 0 });
+    if (rec.plan && rec.plan.fyiPending) { rec.plan.fyiPending = false; if (!ctx.quiet) planDelegatedFyi_(ctx, g, gid, { id: rec.plan.bot, name: rec.plan.bot }); }
     if (rec.sends >= 2 && !openIdle.length && !waiting.some(function(w) { return waitingId_(w.o) === wid; })) {
       escalate_(ctx, gid, wid, 'Goal ' + gid + ' has no open milestones after 2 goal_no_open_work alerts; finished work has not met the done predicate: ' + clip_(str_(g.o.done_predicate), 120));
       waiting = readTable_(ctx.ss, 'Waiting_On_Owner').rows;
     }
-    if (rec.last && ctx.t - rec.last < 60 * MIN_) { ctx.res.deduped++; return; }
-    if (ctx.dl.alerts[key] || ctx.dl.items[key]) return;
     var verified = rows.filter(function(r) { return low_(r.o.status) === 'verified_done'; }).map(function(r) {
       return { milestone_id: clean_(r.o.milestone_id, 40), title: clean_(r.o.title, 140), owner_bot_id: clean_(r.o.owner_bot_id, 64), evidence_ref: clean_(r.o.evidence_ref, 200), evidence_status: clean_(r.o.evidence_status, 30) };
     });
+    // v3.4.8 planner delegation
+    var planner = plannerBot_(ctx), noResp = false;
+    if (rec.plan && !rec.plan.fallback) {
+      if (ctx.t - rec.plan.at < 60 * MIN_) { ctx.res.deduped++; return; }
+      // Planner did not add open work within 60 minutes: count a miss and let Inactivity plan.
+      noResp = true;
+      if (!rec.plan.missed) { rec.plan.missed = true; noteRel_(ctx, rec.plan.bot, false); logAct_(ctx.ss, ctx.now, 'planner_no_response', gid, ctx.tier, 'Planner bot ' + rec.plan.bot + ' added no open work within 60 minutes; miss counted'); }
+    } else if (rec.plan && rec.plan.fallback) {
+      noResp = true;
+    } else if (planner) {
+      if (rec.last && ctx.t - rec.last < 60 * MIN_ && !rec.planFailed) { ctx.res.deduped++; return; }
+      if (ctx.quiet) return;
+      var pk = 'plan:' + gid;
+      if (ctx.dl.items[pk]) return; // earlier attempt is pending retry
+      var pp = planPayload_(ctx, g, gid, verified, waiting, planner, pk + ':' + ctx.t);
+      var pd = mkDeliv_(pk, 'plan_request', '', '', '', gid, planner.id, planner.name, pp, pk, false, '', ctx.t); pd.planReq = true;
+      var sentPlan = execDeliv_(ctx, pd, null);
+      if (sentPlan) {
+        // execDeliv_ records rec.plan and counts it as the first idle alert for W-IDLE timing.
+        if (rec.plan) rec.plan.fyiPending = false;
+        planDelegatedFyi_(ctx, g, gid, planner);
+      } else if (!ctx.dl.items[pk]) {
+        // Delivery failed outright: fall back to Inactivity now.
+        rec.planFailed = true;
+        logAct_(ctx.ss, ctx.now, 'plan_request_failed', gid, ctx.tier, 'Plan request to ' + planner.name + ' failed; Inactivity plans');
+      } else return;
+      if (sentPlan) return;
+    }
+    if (rec.last && ctx.t - rec.last < 60 * MIN_) { ctx.res.deduped++; return; }
+    if (ctx.dl.alerts[key] || ctx.dl.items[key]) return;
     var summary = 'Goal ' + gid + ' is active but has no open milestones; plan the next step toward: ' + clip_(str_(g.o.done_predicate), 120);
-    var queued = function() { ctx.dl.alerts[key] = { code: 'goal_no_open_work', codes: ['goal_no_open_work'], tab: 'Goals', idCol: 'goal_id', rowId: gid, goal: gid, summary: clean_(summary, 180), createdAt: ctx.t, idleGoal: true }; capAlerts_(ctx); writeChunks_(K_DL_, ctx.dl); };
+    if (noResp) summary = 'Planner bot ' + rec.plan.bot + ' did not add open work within 60 minutes; Inactivity should plan the next step for goal ' + gid + ' toward: ' + clip_(str_(g.o.done_predicate), 100);
+    var queued = function() { ctx.dl.alerts[key] = { code: 'goal_no_open_work', codes: ['goal_no_open_work'], tab: 'Goals', idCol: 'goal_id', rowId: gid, goal: gid, summary: clean_(summary, 180), createdAt: ctx.t, idleGoal: true, plannerNoResp: noResp, plannerBot: noResp ? rec.plan.bot : '' }; capAlerts_(ctx); writeChunks_(K_DL_, ctx.dl); };
+    var markSent = function() { rec.sends++; rec.last = ctx.t; if (noResp) rec.plan.fallback = true; };
     if (ctx.quiet) { queued(); return; }
     if ((ctx.b.progress || 0) >= progressCap_(ctx)) { ctx.res.budget_blocked++; queued(); return; }
     if (!inactRoute_(ctx)) { ctx.res.errors.push('missing_route:inactivity'); logAct_(ctx.ss, ctx.now, 'missing_route', gid, ctx.tier, 'No route for Inactivity'); return; }
@@ -1227,9 +1281,54 @@ function idleGoals_(ctx) {
     p.next_step_to_done = clean_(g.o.next_step_to_done, 300);
     p.verified_milestones = verified;
     p.action_required = 'Plan the next concrete milestone(s) backward from done_predicate and assign them now.';
-    if (execDeliv_(ctx, mkDeliv_(key, 'goal_no_open_work', '', '', '', gid, 'inactivity', 'Inactivity', p, key, true, 'goal_no_open_work', ctx.t), null)) { rec.sends++; rec.last = ctx.t; }
+    if (noResp) { p.planner_no_response = true; p.planner_bot_id = rec.plan.bot; p.action_required = 'The planner bot did not respond. Plan the next concrete milestone(s) backward from done_predicate and assign them now; mention the planner miss in the digest.'; }
+    if (execDeliv_(ctx, mkDeliv_(key, 'goal_no_open_work', '', '', '', gid, 'inactivity', 'Inactivity', p, key, true, 'goal_no_open_work', ctx.t), null)) markSent();
   });
   for (var k in idle) if (has_(idle, k) && !goals.rows.some(function(g) { return str_(g.o.goal_id) === k; })) delete idle[k];
+}
+// v3.4.8: Settings.planner_bot_id names the bot that creates next tasks when work runs out.
+// It must be set, be on Team_Roster, be active, and have a registered webhook; otherwise Inactivity plans.
+function plannerBot_(ctx) {
+  var pid = str_(ctx.cfg.planner_bot_id); if (!pid) return null;
+  if (pid === 'inactivity' || pid === str_(ctx.cfg.inactivity_bot_id)) return null;
+  var r = ctx.roster && ctx.roster[pid]; if (!r) return null;
+  if (ctx.hasActiveCol && /^(no|n|false|0|off|dropped|inactive)$/.test(low_(r.active))) return null;
+  if (/^(no|n|false|0|off|dropped|inactive|removed)$/.test(low_(r.status))) return null;
+  if (!routeFor_(pid)) return null;
+  return { id: pid, name: clean_(r.bot_name, 60) || pid };
+}
+function plannerWindow_(ctx, gid) {
+  var rec = ctx.st.idle && ctx.st.idle[gid];
+  return !!(rec && rec.plan && str_(ctx.cfg.planner_bot_id) && rec.plan.bot === str_(ctx.cfg.planner_bot_id));
+}
+function planPayload_(ctx, g, gid, verified, waiting, planner, idem) {
+  var p = basePayload_(ctx, 'sheet.plan_request', 'Goals', gid, gid, idem);
+  p.planner_bot_id = planner.id;
+  p.untrusted_fields = ['title', 'done_predicate', 'next_step_to_done', 'verified_milestones', 'open_waiting_on_owner', 'roster'];
+  p.title = clean_(g.o.title, 140); p.done_predicate = clean_(g.o.done_predicate, 300); p.next_step_to_done = clean_(g.o.next_step_to_done, 300);
+  p.verified_milestones = verified;
+  p.open_waiting_on_owner = waiting.filter(function(w) { return str_(w.o.goal_id) === gid && !/^(resolved|closed|done)$/.test(low_(w.o.status)); }).slice(0, 10).map(function(w) {
+    return { item_id: clean_(waitingId_(w.o), 60), type: clean_(w.o.type || w.o.item_type, 40), prompt: clean_(w.o.prompt || w.o.question, 200), status: clean_(w.o.status, 20) };
+  });
+  p.roster = [];
+  for (var b in ctx.roster) if (has_(ctx.roster, b) && botActive_(ctx, b) && b !== 'inactivity' && b !== str_(ctx.cfg.inactivity_bot_id)) {
+    var r = ctx.roster[b];
+    p.roster.push({ bot_id: clean_(b, 64), bot_name: clean_(r.bot_name, 60), role: clean_(r.capabilities, 200), on_goal_relevance: clean_(r.on_goal_relevance, 40), has_webhook: !!routeFor_(b) });
+  }
+  p.instruction = 'Goal ' + gid + ' is active, its done predicate is not met, and it has no open milestones. Following bot-sheet-protocol (sheet.plan_request), add 1-3 new assigned Milestones rows that move the goal toward done_predicate: each with a new milestone_id, goal_id, title, owner_bot_id of an active roster bot, status=assigned, a dated due_at, next_action naming the part of the predicate it advances, revision=1, coord_ack=1. No busywork. If no bot can do the next step, add one capability_gap row to Waiting_On_Owner instead. Reply with nothing else.';
+  return p;
+}
+function planDelegatedFyi_(ctx, g, gid, planner) {
+  var summary = 'Goal ' + gid + ' has no open work; plan request sent to planner bot ' + planner.name + '. Log only.';
+  var fk = 'plandeleg:' + gid + ':' + ctx.t;
+  var queue = function() { ctx.dl.alerts[fk] = { code: 'plan_delegated', codes: ['plan_delegated'], tab: 'Goals', idCol: 'goal_id', rowId: gid, goal: gid, summary: clean_(summary, 180), createdAt: ctx.t, planDeleg: true, plannerBot: planner.id }; capAlerts_(ctx); writeChunks_(K_DL_, ctx.dl); };
+  if ((ctx.b.progress || 0) >= progressCap_(ctx) || !inactRoute_(ctx)) { queue(); return; }
+  var p = basePayload_(ctx, 'sheet.accountability_exception', 'Goals', gid, gid, fk);
+  p.exceptions = [{ code: 'plan_delegated', summary: clean_(summary, 180) }];
+  p.planner_bot_id = planner.id; p.title = clean_(g.o.title, 140);
+  p.action_required = 'Log only: the planner bot was asked to create the next tasks. No action.';
+  var d = mkDeliv_(fk, 'plan_delegated', '', '', '', gid, 'inactivity', 'Inactivity', p, fk, true, 'plan_delegated', ctx.t); d.progress = true;
+  if (!execDeliv_(ctx, d, null)) queue();
 }
 // v3.4.7b progress lane: done rows awaiting verification are batched per goal (up to 5 rows per wake)
 // and sent on the progress budget, not the problem-exception cap.
