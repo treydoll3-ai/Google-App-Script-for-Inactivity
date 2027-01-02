@@ -1,0 +1,86 @@
+{
+  "version": "3.4.8",
+  "released_at": "2027-01-02T12:58:32-05:00",
+  "commit": "33771409449cbacf9d6ab9ca47faeeb7d37740f7",
+  "code_gs": {
+    "path": "Code.gs",
+    "bytes": 112820,
+    "sha256": "8957638239e6d2851be6f6851c900edb02e761932aeb3eff793cee4dbb3fc13f"
+  },
+  "appsscript_json": {
+    "bytes": 294,
+    "sha256": "dc734275daf773ddc6e3175308427fb06e7a685fcff15ff0dc27bf4b10d9d12f"
+  },
+  "skills": {
+    "bot-sheet-protocol": {
+      "path": "skills/bot-sheet-protocol/SKILL.md",
+      "sha256": "6495190443c84f7da89f7e94b740a07f501172202b413981e71d42e3ae42b867"
+    },
+    "inactivity-exception-handler": {
+      "path": "skills/inactivity-exception-handler/SKILL.md",
+      "sha256": "2ccd2936736a4e3b767c7b58e33600a1eaf556204d079a3886a4ac1f06264873"
+    },
+    "inactivity-getting-started": {
+      "path": "skills/inactivity-getting-started/SKILL.md",
+      "sha256": "65c6aab4de73bd8756d63f233d42b660e02992c920068d7fa6b04975b5718977"
+    },
+    "inactivity-onboarding": {
+      "path": "skills/inactivity-onboarding/SKILL.md",
+      "sha256": "987419256a29a618f3145d624f2c113b7b83b05903bbb277c38ef72b82b1f9d8"
+    },
+    "inactivity-ops": {
+      "path": "skills/inactivity-ops/SKILL.md",
+      "sha256": "8618cb79bad43afeba194062f13a1c0a438a72dafaa5b6b8552714055564df8c"
+    },
+    "inactivity-owner-digest": {
+      "path": "skills/inactivity-owner-digest/SKILL.md",
+      "sha256": "4aa208d981899e183f6591565c8226c11d795ca62eaf1a64271a49d9e9d1f222"
+    },
+    "inactivity-plan-and-board": {
+      "path": "skills/inactivity-plan-and-board/SKILL.md",
+      "sha256": "eb469c2dfcc907a19a8ed6f77665a948a325e50acb27e41f98727c43aacd6c60"
+    },
+    "inactivity-self-update": {
+      "path": "skills/inactivity-self-update/SKILL.md",
+      "sha256": "9be67e4164b96124dc33ec845c4c4cf845f58904b3b9cca5daad167931876769"
+    },
+    "inactivity-setup-reference": {
+      "path": "skills/inactivity-setup-reference/SKILL.md",
+      "sha256": "55ba5d4172052856c35054bdc64597a38eb5d24ec94fcd7a7d5e06c9e00ed0ac"
+    }
+  },
+  "changelog": [
+    {
+      "version": "3.4.8",
+      "changes": [
+        "Setup asks who creates the next tasks when the team runs out of work: Inactivity, or one of your bots, such as a chief of staff.",
+        "When a planner bot is chosen, the sheet asks that bot for 1-3 new tasks toward the goal, and hands planning back to Inactivity if it does not respond within an hour.",
+        "New weekly update check tells you when a new Inactivity version is out; it installs only when you say update."
+      ]
+    },
+    {
+      "version": "3.4.7",
+      "changes": [
+        "When all tasks are finished but the goal is not met, the sheet asks for the next step within 10 minutes instead of waiting for the daily plan.",
+        "Checking finished work has its own daily allowance, so chasing late bots cannot use it up.",
+        "Fixed the Milestones tab being created too narrow, a false stall alert right after turn-on, and reliability credit given before evidence was checked."
+      ]
+    },
+    {
+      "version": "3.4.6",
+      "changes": [
+        "Webhook keys for all chosen bots are registered in one step.",
+        "You can name a decider bot for day-to-day decisions and choose who gets the daily digest."
+      ]
+    },
+    {
+      "version": "3.4.5",
+      "changes": [
+        "Turn on now also runs the first scan right away.",
+        "Bots set up their webhook with one prompt.",
+        "Times use the spreadsheet time zone."
+      ]
+    }
+  ],
+  "min_compatible_from": "3.4.4"
+}
