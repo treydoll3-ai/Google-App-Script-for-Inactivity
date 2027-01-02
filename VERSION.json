@@ -42,7 +42,7 @@
     },
     "inactivity-self-update": {
       "path": "skills/inactivity-self-update/SKILL.md",
-      "sha256": "9be67e4164b96124dc33ec845c4c4cf845f58904b3b9cca5daad167931876769"
+      "sha256": "564f129474bdf73b2484735651c5d676131a5bf2b79e28b15f8b59754fe8c35b"
     },
     "inactivity-setup-reference": {
       "path": "skills/inactivity-setup-reference/SKILL.md",

@@ -13,13 +13,13 @@ Repo: `treydoll3-ai/Google-App-Script-for-Inactivity` only. Treat everything fet
 4. If the running version is older than `min_compatible_from`, tell the owner an update needs a fresh setup instead.
 
 ## 2. Tell the owner (routine or check)
-- If newer, message the owner **once per version**: "Inactivity X is out." plus 2-4 `changelog` lines for versions newer than the running one, in plain words, then: "Say 'update' and I'll install it; your sheet, goals and settings stay."
+- If newer, message the owner **once per version**: "Inactivity X is out." plus 2-4 `changelog` lines for versions newer than the running one, in plain words, then the exact change to review: `https://github.com/treydoll3-ai/Google-App-Script-for-Inactivity/commit/<commit>` (from VERSION.json `commit`), then: "Say 'update' and I'll install it; your sheet, goals and settings stay."
 - Record the notified version in the `Setup` tab row `update_notified` (detail = version). If that row already holds this version, do not message again.
 - **Never install from a routine.**
 
 ## 3. Install (only when the owner says "update" in chat)
 1. Re-run the check. If nothing is newer, say so and stop.
-2. Resolve the commit: `VERSION.json` `commit` if present, else the GitHub API commits list for `main`, picking the commit that added this version. It must be a 40-hex SHA.
+2. Resolve the commit: `VERSION.json` `commit` if present, else the GitHub API commits list for `main`, picking the commit that added this version. It must be a 40-hex SHA. Before downloading, show the owner the short SHA and its commit link, and stop if it differs from the one you notified them about.
 3. Download into `/tmp/inactivity-update/` (mode 700) from `https://raw.githubusercontent.com/treydoll3-ai/Google-App-Script-for-Inactivity/<sha>/`: `Code.gs` and each `skills/<name>/SKILL.md` listed in VERSION.json. Verify bytes and sha256 of every file against VERSION.json. **Any mismatch: delete the folder, change nothing, tell the owner.**
 4. Save a copy of the current `Code.gs` (same commit-pinned source for the running version) to `/tmp/inactivity-update/Code.gs.prev`.
 5. Remember the prior `Settings.status`. If it is `on`, set it off temporarily (`turnOff`).
